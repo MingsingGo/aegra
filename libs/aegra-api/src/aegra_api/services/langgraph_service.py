@@ -727,9 +727,10 @@ def create_run_config(
 
     # Merge server-provided fields (do NOT overwrite if client already set)
     cfg["configurable"].setdefault("thread_id", thread_id)
-    cfg["configurable"].setdefault("run_id", run_id)
-
-    # Ensure the root run ID is set to match so that astream_events recognizes it
+    # NOTE: run_id must ONLY be at config top-level, NOT in configurable.
+    # Putting run_id in configurable causes:
+    #   1. graph_streaming.py event filtering mismatch → "no response"
+    #   2. Checkpoint restore pollution via patch_configurable
     cfg.setdefault("run_id", run_id)
 
     # Add observability callbacks from various potential sources
