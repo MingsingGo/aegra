@@ -169,6 +169,22 @@ Set `CRON_ENABLED=false` to disable scheduling without removing cron records. Jo
 Cron firing is **at-least-once**: if a worker crashes after claiming a cron but before the run setup commits, the claim eventually expires (after `CRON_CLAIM_DURATION_SECONDS`) and another tick re-fires the cron. Make agent runs idempotent if duplicate firings are unacceptable.
 </Note>
 
+## Assistant schema cache
+
+`GET /assistants/{id}/schemas` extracts input/output/state/config/context JSON schemas from the compiled graph. For complex graphs (many tools or middleware, deep `$defs`) a single extraction can take tens of seconds, so results are cached per compiled graph instance. Optional startup warmup pre-extracts schemas in the background so the first request is fast.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SCHEMA_CACHE_ENABLED` | `true` | Cache schema extraction results per compiled graph instance |
+| `SCHEMA_CACHE_MAX_SIZE` | `128` | Maximum number of cached entries (LRU eviction) |
+| `SCHEMA_CACHE_WARMUP_GRAPHS` | `""` | Comma-separated graph ids to pre-extract at startup; `*` warms every registered static graph; empty disables warmup |
+| `SCHEMA_CACHE_WARMUP_CONCURRENCY` | `1` | Maximum concurrent extractions during warmup |
+| `SCHEMA_CACHE_WARMUP_TIMEOUT_SECONDS` | `300` | Overall warmup deadline; on timeout the server keeps running with whatever was warmed |
+
+<Note>
+Only static graphs benefit from caching and warmup. Factory graphs build a fresh instance per request (their schemas may depend on the user), so they are skipped during warmup and naturally miss the cache. The cache is cleared automatically when graphs are hot-reloaded.
+</Note>
+
 ## Prometheus metrics
 
 | Variable | Default | Description |

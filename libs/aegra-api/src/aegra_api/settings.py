@@ -428,6 +428,48 @@ class CronSettings(EnvBase):
         return self
 
 
+class SchemaCacheSettings(EnvBase):
+    """Assistant schema extraction cache and startup warmup.
+
+    Schema extraction (input/output/state/config/context JSON schemas) can
+    take tens of seconds for complex graphs. Results are cached per compiled
+    graph instance; warmup pre-populates the cache in the background at
+    startup so the first ``/assistants/{id}/schemas`` call is fast.
+    """
+
+    SCHEMA_CACHE_ENABLED: bool = True
+    SCHEMA_CACHE_MAX_SIZE: int = 128
+    # Comma-separated graph ids to warm at startup. "*" warms every
+    # registered static graph; empty (default) disables warmup.
+    SCHEMA_CACHE_WARMUP_GRAPHS: str = ""
+    SCHEMA_CACHE_WARMUP_CONCURRENCY: int = 1
+    SCHEMA_CACHE_WARMUP_TIMEOUT_SECONDS: float = 300.0
+
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> "SchemaCacheSettings":
+        """Reject non-positive cache/warmup tunables during settings validation."""
+        if self.SCHEMA_CACHE_MAX_SIZE <= 0:
+            raise ValueError(f"SCHEMA_CACHE_MAX_SIZE must be greater than 0, got {self.SCHEMA_CACHE_MAX_SIZE}")
+        if self.SCHEMA_CACHE_WARMUP_CONCURRENCY <= 0:
+            raise ValueError(
+                f"SCHEMA_CACHE_WARMUP_CONCURRENCY must be greater than 0, got {self.SCHEMA_CACHE_WARMUP_CONCURRENCY}"
+            )
+        if self.SCHEMA_CACHE_WARMUP_TIMEOUT_SECONDS <= 0:
+            raise ValueError(
+                f"SCHEMA_CACHE_WARMUP_TIMEOUT_SECONDS must be greater than 0, "
+                f"got {self.SCHEMA_CACHE_WARMUP_TIMEOUT_SECONDS}"
+            )
+        return self
+
+    @computed_field
+    @property
+    def warmup_graph_ids(self) -> tuple[str, ...]:
+        """Parse SCHEMA_CACHE_WARMUP_GRAPHS into a tuple of graph ids ("*" kept verbatim)."""
+        if not self.SCHEMA_CACHE_WARMUP_GRAPHS:
+            return ()
+        return tuple(part.strip() for part in self.SCHEMA_CACHE_WARMUP_GRAPHS.split(",") if part.strip())
+
+
 class Settings:
     """Container object that instantiates all application settings groups."""
 
@@ -440,6 +482,7 @@ class Settings:
         self.redis = RedisSettings()
         self.worker = WorkerSettings()
         self.cron = CronSettings()
+        self.schema_cache = SchemaCacheSettings()
 
 
 settings = Settings()

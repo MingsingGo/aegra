@@ -1,7 +1,8 @@
 """FastAPI application for Aegra (Agent Protocol Server)"""
 
+import asyncio
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 import structlog
@@ -33,6 +34,7 @@ from aegra_api.middleware import ContentTypeFixMiddleware, StructLogMiddleware
 from aegra_api.models.errors import AgentProtocolError, get_error_type
 from aegra_api.observability.metrics import setup_prometheus_metrics
 from aegra_api.observability.setup import setup_observability
+from aegra_api.services.assistant_service import warmup_schema_cache
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.cron_scheduler import cron_scheduler
 from aegra_api.services.executor import executor
@@ -74,6 +76,19 @@ def _log_connection_help(error: Exception) -> None:
     )
 
 
+async def _run_schema_cache_warmup() -> None:
+    """Run schema cache warmup in the background; never fail startup."""
+    timeout_seconds = settings.schema_cache.SCHEMA_CACHE_WARMUP_TIMEOUT_SECONDS
+    try:
+        await asyncio.wait_for(warmup_schema_cache(), timeout=timeout_seconds)
+    except TimeoutError:
+        logger.warning("schema_cache_warmup_timeout", timeout_seconds=timeout_seconds)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 — warmup is best-effort, never fail startup
+        logger.warning("schema_cache_warmup_error", exc_info=True)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """FastAPI lifespan context manager for startup/shutdown"""
@@ -101,6 +116,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # Initialize LangGraph service
     langgraph_service = get_langgraph_service()
     await langgraph_service.initialize()
+
+    # Warm the schema cache in the background (opt-in via SCHEMA_CACHE_WARMUP_GRAPHS)
+    schema_warmup_task: asyncio.Task[None] | None = None
+    if settings.schema_cache.SCHEMA_CACHE_ENABLED and settings.schema_cache.warmup_graph_ids:
+        schema_warmup_task = asyncio.create_task(_run_schema_cache_warmup())
 
     # Initialize Redis broker (if enabled)
     if settings.redis.REDIS_BROKER_ENABLED:
@@ -138,7 +158,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
     yield
 
-    # Shutdown order: cron → reaper → executor (drains jobs) → broker → Redis → DB
+    # Shutdown order: warmup → cron → reaper → executor (drains jobs) → broker → Redis → DB
+    if schema_warmup_task is not None and not schema_warmup_task.done():
+        schema_warmup_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await schema_warmup_task
     if settings.cron.CRON_ENABLED:
         await cron_scheduler.stop()
     if settings.redis.REDIS_BROKER_ENABLED:

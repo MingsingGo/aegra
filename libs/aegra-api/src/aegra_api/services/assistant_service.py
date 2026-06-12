@@ -14,13 +14,16 @@ This is the first service layer implementation in Aegra. The pattern will be
 applied to other APIs (runs, threads, crons) as part of ongoing refactoring.
 """
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
+import structlog
 from fastapi import Depends, HTTPException
 from langchain_core.runnables.utils import create_model
+from langgraph.pregel.protocol import PregelProtocol
 from pydantic import TypeAdapter
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -30,7 +33,11 @@ from aegra_api.core.orm import AssistantVersion as AssistantVersionORM
 from aegra_api.core.orm import get_session
 from aegra_api.models import Assistant, AssistantCreate, AssistantUpdate
 from aegra_api.models.auth import User
+from aegra_api.services import schema_cache
 from aegra_api.services.langgraph_service import LangGraphService, get_langgraph_service
+from aegra_api.settings import settings
+
+logger = structlog.get_logger(__name__)
 
 
 def to_pydantic(row: AssistantORM) -> Assistant:
@@ -119,6 +126,66 @@ def _extract_graph_schemas(graph) -> dict:
         "config_schema": config_schema,
         "context_schema": context_schema,
     }
+
+
+def extract_graph_schemas_cached(graph: PregelProtocol) -> dict[str, Any]:
+    """``_extract_graph_schemas`` with a per-graph-instance cache in front."""
+    if not settings.schema_cache.SCHEMA_CACHE_ENABLED:
+        return _extract_graph_schemas(graph)
+
+    cached = schema_cache.get(graph)
+    if cached is not None:
+        return cached
+
+    schemas = _extract_graph_schemas(graph)
+    schema_cache.put(graph, schemas)
+    return schemas
+
+
+async def warmup_schema_cache() -> None:
+    """Pre-extract schemas for configured graphs so the first request is fast.
+
+    Static graphs only: factory graphs build a fresh instance per request,
+    so a warmed entry could never be hit again.
+    """
+    cfg = settings.schema_cache
+    if not cfg.SCHEMA_CACHE_ENABLED or not cfg.warmup_graph_ids:
+        return
+
+    langgraph_service = get_langgraph_service()
+    available = langgraph_service.list_graphs()
+    requested = list(available) if "*" in cfg.warmup_graph_ids else list(cfg.warmup_graph_ids)
+
+    unknown = [graph_id for graph_id in requested if graph_id not in available]
+    if unknown:
+        logger.warning("schema_cache_warmup_unknown_graphs", graph_ids=unknown)
+
+    known = [graph_id for graph_id in requested if graph_id in available]
+    skipped = [graph_id for graph_id in known if langgraph_service.is_factory_graph(graph_id)]
+    if skipped:
+        logger.info("schema_cache_warmup_skipped_factory_graphs", graph_ids=skipped)
+
+    target = [graph_id for graph_id in known if graph_id not in skipped]
+    if not target:
+        return
+
+    semaphore = asyncio.Semaphore(cfg.SCHEMA_CACHE_WARMUP_CONCURRENCY)
+
+    async def _warm_one(graph_id: str) -> None:
+        async with semaphore:
+            try:
+                graph = await langgraph_service.get_graph_for_validation(graph_id)
+                if schema_cache.get(graph) is not None:
+                    return
+                schemas = await asyncio.to_thread(_extract_graph_schemas, graph)
+                schema_cache.put(graph, schemas)
+                logger.info("schema_cache_warmed", graph_id=graph_id)
+            except Exception:  # noqa: BLE001 — warmup is best-effort, never fail startup
+                logger.warning("schema_cache_warmup_failed", graph_id=graph_id, exc_info=True)
+
+    logger.info("schema_cache_warmup_started", graph_ids=target)
+    await asyncio.gather(*(_warm_one(graph_id) for graph_id in target))
+    logger.info("schema_cache_warmup_finished")
 
 
 def _escape_like(value: str) -> str:
@@ -503,7 +570,7 @@ class AssistantService:
                 assistant.graph_id,
                 user=user,
             )
-            schemas = _extract_graph_schemas(graph)
+            schemas = extract_graph_schemas_cached(graph)
 
             return {"graph_id": assistant.graph_id, **schemas}
 
@@ -577,7 +644,7 @@ class AssistantService:
 
             try:
                 subgraphs = {
-                    ns: _extract_graph_schemas(subgraph)
+                    ns: extract_graph_schemas_cached(subgraph)
                     async for ns, subgraph in graph.aget_subgraphs(namespace=namespace, recurse=recurse)
                 }
                 return subgraphs

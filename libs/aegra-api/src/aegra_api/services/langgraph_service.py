@@ -29,6 +29,7 @@ from aegra_api.observability.base import (
     get_tracing_callbacks,
     get_tracing_metadata,
 )
+from aegra_api.services import schema_cache
 from aegra_api.services.graph_factory import (
     AccessContext,
     build_server_runtime,
@@ -595,6 +596,10 @@ class LangGraphService:
         """List all available graphs."""
         return {graph_id: info["file_path"] for graph_id, info in self._graph_registry.items()}
 
+    def is_factory_graph(self, graph_id: str) -> bool:
+        """True if the graph is built per-request by a factory callable."""
+        return graph_id in self._graph_factories
+
     def invalidate_cache(self, graph_id: str | None = None) -> None:
         """Invalidate graph cache for hot-reload.
 
@@ -623,6 +628,9 @@ class LangGraphService:
                 if key.startswith("aegra_graphs."):
                     sys.modules.pop(key, None)
         clear_factory_registry(graph_id)
+        # Schema cache keys are graph-instance identities and cannot be mapped
+        # back to a graph_id, so hot-reload clears the whole cache.
+        schema_cache.clear()
 
     def get_config(self) -> dict[str, Any] | None:
         """Get loaded configuration"""
